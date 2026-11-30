@@ -319,7 +319,7 @@ fn run_infra(
   // non-fatal — the infrastructure change already succeeded.
   if let Some(repo) = &repo {
     log_step!("infra record applied version {unit}");
-    if let Err(e) = record_applied(repo, env, unit) {
+    if let Err(e) = record_applied(repo, env, unit, config.git.push) {
       log_warn!("infra failed to record applied commit: {e:#}");
     }
   }
@@ -351,19 +351,38 @@ fn maybe_commit_dirty(
 }
 
 /// Force-update a moving tag `infra-applied/<env>/<unit>` to point at the
-/// current HEAD, then push it. This is the breadcrumb that maps an
-/// (env, unit) to the commit last applied to it.
+/// current HEAD. The tag is the breadcrumb that maps an (env, unit) to the
+/// commit last applied to it.
+///
+/// With `push` (`git.push` in dogma.yml, default true) the current branch is
+/// pushed first and the tag after it, to every remote: the applied commit is
+/// then on the branch of every remote, so a fresh clone applies the same code
+/// instead of an older one. A branch that cannot be pushed (detached HEAD,
+/// rejected push) is a warning: the tag is still pushed. Without `push` the
+/// tag stays local.
 fn record_applied(
   repo: &git2::Repository,
   env: &str,
   unit: &str,
+  push: bool,
 ) -> Result<()> {
+  if push {
+    log_step!("infra pushing branch to remotes");
+    if let Err(e) = git::push_commits(repo) {
+      log_warn!("infra failed to push the branch: {e:#}");
+    }
+  }
+
   let tag = format!("infra-applied/{env}/{unit}");
   let short = git::head_short_sha(repo)?;
   log_step!("infra tagging {tag} -> {short}");
   git::set_moving_tag(repo, &tag)?;
-  log_step!("infra pushing tag {tag} to remotes");
-  git::push_tag_force(repo, &tag)?;
+  if push {
+    log_step!("infra pushing tag {tag} to remotes");
+    git::push_tag_force(repo, &tag)?;
+  } else {
+    log_dim!("infra git.push is false — branch and tag stay local");
+  }
   Ok(())
 }
 
@@ -782,5 +801,107 @@ provider "registry.opentofu.org/hetznercloud/hcloud" {
     fs::write(dir.join(".terraform.lock.hcl"), "").unwrap();
     assert!(!providers_cached(&dir));
     fs::remove_dir_all(&dir).unwrap();
+  }
+}
+
+#[cfg(test)]
+mod record_applied_tests {
+  use super::record_applied;
+  use std::path::Path;
+  use std::process::Command;
+
+  fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+      .current_dir(dir)
+      .args(args)
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+  }
+
+  /// Bare remote `origin` and a clone of it on branch `master` holding one
+  /// pushed commit and one local commit (the one `infra apply` just made).
+  fn repo_ahead_of_remote(dir: &Path) -> git2::Repository {
+    let remote = dir.join("remote.git");
+    let work = dir.join("work");
+    git(dir, &["init", "--bare", "-b", "master", "remote.git"]);
+    git(dir, &["clone", "-q", remote.to_str().unwrap(), "work"]);
+    git(&work, &["config", "user.name", "test"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "commit.gpgsign", "false"]);
+    git(&work, &["checkout", "-q", "-b", "master"]);
+    std::fs::write(work.join("main.tf"), "a\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "init"]);
+    git(&work, &["push", "-q", "origin", "master"]);
+    std::fs::write(work.join("main.tf"), "b\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "chore: change"]);
+    git2::Repository::open(&work).unwrap()
+  }
+
+  #[test]
+  fn apply_pushes_branch_and_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo_ahead_of_remote(dir.path());
+    let work = dir.path().join("work");
+    let remote = dir.path().join("remote.git");
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    record_applied(&repo, "prod", "hetzner", true).unwrap();
+
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/master"]), head);
+    assert_eq!(
+      git(
+        &remote,
+        &["rev-parse", "refs/tags/infra-applied/prod/hetzner"]
+      ),
+      head
+    );
+  }
+
+  #[test]
+  fn detached_head_still_pushes_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let remote = dir.path().join("remote.git");
+    repo_ahead_of_remote(dir.path());
+    let pushed = git(&remote, &["rev-parse", "refs/heads/master"]);
+    git(&work, &["checkout", "-q", "--detach"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let repo = git2::Repository::open(&work).unwrap();
+
+    record_applied(&repo, "prod", "hetzner", true).unwrap();
+
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/master"]), pushed);
+    assert_eq!(
+      git(
+        &remote,
+        &["rev-parse", "refs/tags/infra-applied/prod/hetzner"]
+      ),
+      head
+    );
+  }
+
+  #[test]
+  fn push_disabled_keeps_branch_and_tag_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo_ahead_of_remote(dir.path());
+    let work = dir.path().join("work");
+    let remote = dir.path().join("remote.git");
+    let pushed = git(&remote, &["rev-parse", "refs/heads/master"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    record_applied(&repo, "prod", "hetzner", false).unwrap();
+
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/master"]), pushed);
+    assert_eq!(git(&remote, &["tag", "--list"]), "");
+    assert_eq!(
+      git(
+        &work,
+        &["rev-parse", "refs/tags/infra-applied/prod/hetzner"]
+      ),
+      head
+    );
   }
 }

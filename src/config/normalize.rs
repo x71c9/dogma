@@ -36,8 +36,9 @@ pub fn normalize(repo_root: &Path) -> Result<DogmaConfig> {
 fn unknown_key_warnings(raw: &str) -> Vec<String> {
   const TOP: &[&str] = &[
     "name", "env", "admin", "vault", "machines", "secrets", "infra", "nix",
-    "deploy", "pipeline", "hooks",
+    "deploy", "git", "pipeline", "hooks",
   ];
+  const GIT: &[&str] = &["push"];
   const PIPELINE: &[&str] = &[
     "name",
     "type",
@@ -93,6 +94,15 @@ fn unknown_key_warnings(raw: &str) -> Vec<String> {
             "dogma.yml: machines.{name}: unknown key '{key}' — ignored"
           ));
         }
+      }
+    }
+  }
+
+  // A mistyped `git.pushh: false` would leave pushing on in silence.
+  if let Some(git) = value.get("git").and_then(|g| g.as_mapping()) {
+    for key in git.keys().filter_map(|k| k.as_str()) {
+      if !GIT.contains(&key) {
+        warnings.push(format!("dogma.yml: git: unknown key '{key}' — ignored"));
       }
     }
   }
@@ -427,5 +437,31 @@ machines:
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("machines.backend"));
     assert!(warnings[0].contains("'secrest'"));
+  }
+
+  #[test]
+  fn git_push_yields_no_warnings() {
+    let yml = "name: x\nenv: [dev]\nadmin: []\ngit:\n  push: false\n";
+    assert!(unknown_key_warnings(yml).is_empty());
+  }
+
+  #[test]
+  fn unknown_git_key_warns() {
+    let yml = "name: x\nenv: [dev]\nadmin: []\ngit:\n  pushh: false\n";
+    let warnings = unknown_key_warnings(yml);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("git"));
+    assert!(warnings[0].contains("'pushh'"));
+  }
+
+  #[test]
+  fn git_push_defaults_to_true() {
+    let parse = |yml: &str| -> crate::config::DogmaConfig {
+      serde_yaml::from_str(yml).unwrap()
+    };
+    let base = "name: x\nenv: [dev]\nadmin: []\n";
+    assert!(parse(base).git.push);
+    assert!(parse(&format!("{base}git: {{}}\n")).git.push);
+    assert!(!parse(&format!("{base}git:\n  push: false\n")).git.push);
   }
 }
