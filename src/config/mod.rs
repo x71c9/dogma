@@ -33,6 +33,9 @@ pub struct DogmaConfig {
   pub deploy: DeployBlock,
 
   #[serde(default)]
+  pub git: GitBlock,
+
+  #[serde(default)]
   pub pipeline: Vec<PipelineConfig>,
 
   /// Hooks for the implicit default pipeline, used only when `pipeline` is
@@ -351,6 +354,32 @@ pub struct DeployBlock {
 pub enum DeployStrategy {
   #[default]
   NixosRebuild,
+}
+
+// ---------------------------------------------------------------------------
+// Git block
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GitBlock {
+  /// Push to every remote: the branch and the version tag after
+  /// `deploy --new`, the `deployed-` tag after every deploy, the branch and
+  /// the `infra-applied` tag after `infra apply`. `false` keeps commits and
+  /// tags local; nothing is pushed.
+  #[serde(default = "default_true")]
+  pub push: bool,
+}
+
+impl Default for GitBlock {
+  fn default() -> Self {
+    Self {
+      push: default_true(),
+    }
+  }
+}
+
+fn default_true() -> bool {
+  true
 }
 
 // ---------------------------------------------------------------------------

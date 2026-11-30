@@ -316,7 +316,15 @@ pub fn run(repo_root: &Path, opts: PipelineOptions) -> Result<()> {
   // Step 5: git tags + push
   // -----------------------------------------------------------------------
   log_step!("pipeline [5/6] release tag");
-  release_tag(&repo, &version, &env, &pipeline, &deployed_targets, is_new)?;
+  release_tag(
+    &repo,
+    &version,
+    &env,
+    &pipeline,
+    &deployed_targets,
+    is_new,
+    config.git.push,
+  )?;
 
   // -----------------------------------------------------------------------
   // Step 6: post-deploy hooks
@@ -658,6 +666,7 @@ fn release_tag(
   pipeline: &PipelineConfig,
   deployed_targets: &[String],
   is_new: bool,
+  push: bool,
 ) -> Result<()> {
   let version_suffix = version
     .strip_prefix(&format!("{}/", pipeline.version_prefix))
@@ -676,15 +685,23 @@ fn release_tag(
     }
   );
 
+  if !push {
+    log_dim!("pipeline git.push is false — commits and tags stay local");
+  }
+
   if is_new {
-    git::push_commits(repo)?;
+    if push {
+      git::push_commits(repo)?;
+    }
 
     if git::tag_exists(repo, version)? {
       bail!("tag '{version}' already exists");
     }
     log_info!("pipeline creating annotated tag {version}");
     git::create_annotated_tag(repo, version, &tag_msg)?;
-    git::push_tag(repo, version)?;
+    if push {
+      git::push_tag(repo, version)?;
+    }
   }
 
   if git::tag_exists(repo, &deployed_tag)? {
@@ -692,7 +709,9 @@ fn release_tag(
   } else {
     log_info!("pipeline creating tag {deployed_tag}");
     git::create_lightweight_tag(repo, &deployed_tag)?;
-    git::push_tag(repo, &deployed_tag)?;
+    if push {
+      git::push_tag(repo, &deployed_tag)?;
+    }
   }
 
   Ok(())
@@ -934,6 +953,100 @@ mod tests {
     assert_eq!(
       deploy_order(&cfg).unwrap(),
       vec!["server_database", "server_backend"]
+    );
+  }
+}
+
+#[cfg(test)]
+mod release_tag_tests {
+  use super::release_tag;
+  use crate::config::PipelineConfig;
+  use std::path::Path;
+  use std::process::Command;
+
+  fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+      .current_dir(dir)
+      .args(args)
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+  }
+
+  /// Bare remote `origin` and a clone of it on `master`, one commit ahead.
+  fn repo_ahead_of_remote(dir: &Path) -> git2::Repository {
+    let remote = dir.join("remote.git");
+    let work = dir.join("work");
+    git(dir, &["init", "--bare", "-b", "master", "remote.git"]);
+    git(dir, &["clone", "-q", remote.to_str().unwrap(), "work"]);
+    git(&work, &["config", "user.name", "test"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "commit.gpgsign", "false"]);
+    git(&work, &["config", "tag.gpgsign", "false"]);
+    git(&work, &["checkout", "-q", "-b", "master"]);
+    std::fs::write(work.join("README"), "a\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "init"]);
+    git(&work, &["push", "-q", "origin", "master"]);
+    std::fs::write(work.join("README"), "b\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "chore: release"]);
+    git2::Repository::open(&work).unwrap()
+  }
+
+  fn pipeline() -> PipelineConfig {
+    serde_yaml::from_str("name: p\n").unwrap()
+  }
+
+  #[test]
+  fn new_release_pushes_branch_and_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo_ahead_of_remote(dir.path());
+    let remote = dir.path().join("remote.git");
+    let head = git(&dir.path().join("work"), &["rev-parse", "HEAD"]);
+
+    release_tag(
+      &repo,
+      "deploy/v26.11.0001",
+      "test",
+      &pipeline(),
+      &[],
+      true,
+      true,
+    )
+    .unwrap();
+
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/master"]), head);
+    assert_eq!(
+      git(&remote, &["tag", "--list"]),
+      "deploy/v26.11.0001\ndeployed-test-v26.11.0001"
+    );
+  }
+
+  #[test]
+  fn push_disabled_keeps_branch_and_tags_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo_ahead_of_remote(dir.path());
+    let work = dir.path().join("work");
+    let remote = dir.path().join("remote.git");
+    let pushed = git(&remote, &["rev-parse", "refs/heads/master"]);
+
+    release_tag(
+      &repo,
+      "deploy/v26.11.0001",
+      "test",
+      &pipeline(),
+      &[],
+      true,
+      false,
+    )
+    .unwrap();
+
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/master"]), pushed);
+    assert_eq!(git(&remote, &["tag", "--list"]), "");
+    assert_eq!(
+      git(&work, &["tag", "--list"]),
+      "deploy/v26.11.0001\ndeployed-test-v26.11.0001"
     );
   }
 }
